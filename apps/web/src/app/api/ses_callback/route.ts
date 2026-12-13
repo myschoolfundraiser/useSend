@@ -42,15 +42,15 @@ export async function POST(req: Request) {
     if (message?.notificationType === "Received") {
       if (!(await verifySnsMessageSignature(data)))
         return Response.json({ data: "Event is not valid" }, { status: 401 });
-      await receiveSelfHostedMail(message, data.TopicArn);
-      return Response.json({ data: "Success" });
+      const admission = await receiveSelfHostedMail(message, data.TopicArn);
+      return Response.json({ data: "Success", admission });
     }
     const status = await SesHookParser.queue({
       event: message,
       messageId: data.MessageId,
     });
     if (!status) {
-      return Response.json({ data: "Error in parsing hook" });
+      return Response.json({ data: "Queue unavailable" }, { status: 503 });
     }
 
     return Response.json({ data: "Success" });
@@ -60,8 +60,7 @@ export async function POST(req: Request) {
         { data: "Inbound temporarily unavailable" },
         { status: 503 },
       );
-    console.error(e);
-    return Response.json({ data: "Error is parsing hook" });
+    return Response.json({ data: "Queue unavailable" }, { status: 503 });
   }
 }
 
@@ -76,12 +75,13 @@ async function handleSubscription(message: SnsNotificationMessage) {
     return Response.json({ data: "Invalid subscription URL" }, { status: 400 });
   }
 
-  await fetch(subscribeUrl, {
+  const confirmation = await fetch(subscribeUrl, {
     method: "GET",
     // Do not follow redirects: the confirmation URL must be the AWS SNS host.
     redirect: "error",
   });
 
+  if (!confirmation.ok) return Response.json({ data: "Unavailable" }, { status: 503 });
   const topicArn = message.TopicArn;
   const setting = await db.sesSetting.findFirst({
     where: {

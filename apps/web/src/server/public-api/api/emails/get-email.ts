@@ -29,6 +29,7 @@ const route = createRoute({
           schema: z.object({
             id: z.string(),
             teamId: z.number(),
+            latestStatus: z.nativeEnum(EmailStatus),
             to: z.string().or(z.array(z.string())),
             replyTo: z.string().or(z.array(z.string())).optional(),
             cc: z.string().or(z.array(z.string())).optional(),
@@ -68,6 +69,7 @@ function send(app: PublicAPIApp) {
       },
       select: {
         id: true,
+        latestStatus: true,
         teamId: true,
         to: true,
         from: true,

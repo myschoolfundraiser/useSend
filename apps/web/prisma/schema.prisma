@@ -293,6 +293,7 @@ enum EmailStatus {
 model Email {
   id               String       @id @default(cuid())
   sesEmailId       String?      @unique
+  submissionStartedAt DateTime?
   from             String
   to               String[]
   replyTo          String[]

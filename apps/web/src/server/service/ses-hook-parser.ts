@@ -28,11 +28,17 @@ import {
   SES_WEBHOOK_QUEUE,
 } from "../queue/queue-constants";
 import { getChildLogger, logger, withLogger } from "../logger/log";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { SuppressionService } from "./suppression-service";
 import { WebhookService } from "./webhook-service";
 
-export async function parseSesHook(data: SesEvent) {
+export async function parseSesHook(data: SesEvent, notificationId?: string) {
+  // Reuse event retention and the primary key for completed SNS deliveries.
+  // Distinct engagement notifications for the same email remain distinct.
+  const receipt = notificationId
+    ? "sns-" + createHash("sha256").update(notificationId).digest("hex")
+    : undefined;
+  if (receipt && await db.emailEvent.findUnique({ where: { id: receipt }, select: { id: true } })) return true;
   const mailStatus = getEmailStatus(data);
 
   if (!mailStatus) {
@@ -303,6 +309,7 @@ export async function parseSesHook(data: SesEvent) {
 
   await db.emailEvent.create({
     data: {
+      ...(receipt && { id: receipt }),
       emailId: email.id,
       status: mailStatus,
       data: mailData as any,
@@ -645,7 +652,7 @@ export class SesHookParser {
           queueId: job.id ?? randomUUID(),
         }),
         async () => {
-          await this.execute(job.data);
+          await this.execute(job.data, job.name);
         },
       );
     },
@@ -657,9 +664,9 @@ export class SesHookParser {
     },
   );
 
-  private static async execute(event: SesEvent) {
+  private static async execute(event: SesEvent, notificationId: string) {
     try {
-      await parseSesHook(event);
+      if (!(await parseSesHook(event, notificationId))) throw new Error("SES event unresolved");
     } catch (error) {
       logger.error({ error }, "Error parsing ses hook");
       throw error;
@@ -670,7 +677,7 @@ export class SesHookParser {
     return await this.sesHookQueue.add(
       data.messageId,
       data.event,
-      DEFAULT_QUEUE_OPTIONS,
+      { ...DEFAULT_QUEUE_OPTIONS, jobId: data.messageId, attempts: 5, backoff: { type: "exponential", delay: 5000 } },
     );
   }
 }

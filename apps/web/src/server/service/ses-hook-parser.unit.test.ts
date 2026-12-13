@@ -11,6 +11,7 @@ const { mockDb, mockUpdateCampaignAnalytics, mockWebhookEmit } = vi.hoisted(
         update: vi.fn(),
       },
       emailEvent: {
+        findUnique: vi.fn(),
         findFirst: vi.fn(),
         create: vi.fn(),
       },
@@ -183,4 +184,12 @@ describe("parseSesHook dashboard engagement usage", () => {
       expect(mockDb.emailEvent.create).toHaveBeenCalledTimes(2);
     },
   );
+});
+
+it("skips an already recorded SNS delivery before mutating counters", async () => {
+  vi.clearAllMocks();
+  mockDb.emailEvent.findUnique.mockResolvedValueOnce({ id: "receipt" });
+  expect(await parseSesHook(buildEvent("Open"), "fixture")).toBe(true);
+  expect(mockDb.dailyEmailUsage.upsert).not.toHaveBeenCalled();
+  expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
 });

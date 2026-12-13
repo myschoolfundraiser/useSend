@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -114,6 +115,16 @@ export async function receiveSelfHostedMail(
     await s3.send(new DeleteObjectCommand(object), {
       abortSignal: AbortSignal.timeout(8000),
     });
+    // Report the persisted admission on both the first delivery and a retry.
+    // Keep message identifiers and MIME inside this school's mail database.
+    const [stored] = await db.$queryRaw<{ receivedAt: Date; bytes: number }[]>`
+      SELECT "receivedAt", octet_length(mime) AS bytes FROM "InboundMail"
+      WHERE "domainId" = ${binding.id} AND "sesMessageId" = ${mail.messageId}
+        AND recipient = ${settings.sender}`;
+    if (stored) return {
+      ...stored,
+      key: createHash("sha256").update(JSON.stringify([binding.id, mail.messageId, settings.sender])).digest("hex"),
+    };
   } finally {
     s3.destroy();
   }

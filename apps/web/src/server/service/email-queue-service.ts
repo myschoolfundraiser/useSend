@@ -338,6 +338,8 @@ async function executeEmail(job: QueueEmailJob) {
     return;
   }
 
+  if (email.sesEmailId || !["QUEUED", "SCHEDULED"].includes(email.latestStatus)) return;
+  let attempted = false;
   const attachments: Array<EmailAttachment> = email.attachments
     ? JSON.parse(email.attachments)
     : [];
@@ -433,6 +435,15 @@ async function executeEmail(job: QueueEmailJob) {
 
     const customHeaders = email.headers ? JSON.parse(email.headers) : undefined;
 
+    // Claim before the external call. A timeout or worker crash leaves a
+    // durable ambiguous attempt for reconciliation, never an automatic resend.
+    const claim = await db.email.updateMany({
+      where: { id: email.id, submissionStartedAt: null, sesEmailId: null,
+        latestStatus: { in: ["QUEUED", "SCHEDULED"] } },
+      data: { submissionStartedAt: new Date() },
+    });
+    if (claim.count !== 1) return;
+    attempted = true;
     const messageId = await sendRawEmail({
       to: email.to,
       from: email.from,
@@ -468,6 +479,11 @@ async function executeEmail(job: QueueEmailJob) {
       },
     });
   } catch (error: any) {
+    if (attempted) {
+      // SES callbacks can reconcile using the existing email ID header.
+      logger.error({ emailId: email.id }, "Submission needs reconciliation");
+      return;
+    }
     await db.emailEvent.create({
       data: {
         emailId: email.id,
