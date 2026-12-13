@@ -45,10 +45,11 @@ async function getIdentityArn(domain: string, region: string) {
   return `arn:aws:ses:${region}:${accountId}:identity/${domain}`;
 }
 
-function getSesClient(region: string) {
+function getSesClient(region: string, maxAttempts?: number) {
   return new SESv2Client({
     region: region,
     endpoint: env.AWS_SES_ENDPOINT,
+    maxAttempts,
     ...getAwsCredentialOptions(),
   });
 }
@@ -212,7 +213,8 @@ export async function sendRawEmail({
   inReplyToMessageId?: string;
   emailId?: string;
 }) {
-  const sesClient = getSesClient(region);
+  // SES SendEmail has no idempotency token. A lost reply can follow acceptance.
+  const sesClient = getSesClient(region, 1);
 
   const parsedFrom = from ? parseFromAddress(from) : undefined;
   if (!parsedFrom) {
