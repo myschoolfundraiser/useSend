@@ -9,7 +9,7 @@ import { env } from "~/env";
 import { getAwsCredentialOptions } from "~/server/aws/credentials";
 import { db } from "~/server/db";
 import { inboundThreadKeys } from "./mail-thread-keys";
-import { readSelfHostedMailSettings } from "./self-hosted-mail-bootstrap";
+import { readMailboxes } from "./self-hosted-mail-bootstrap";
 
 const sizeLimit = 262_500;
 const notice = z.object({
@@ -33,17 +33,29 @@ const notice = z.object({
 export async function receiveSelfHostedMail(
   message: unknown,
   topic: string,
-  settings = readSelfHostedMailSettings(),
+  config:
+    | ReturnType<typeof readMailboxes>[number]
+    | ReturnType<typeof readMailboxes> = readMailboxes(),
   createClient = () =>
     new S3Client({
       region: env.AWS_DEFAULT_REGION,
       ...getAwsCredentialOptions(),
     }),
 ) {
-  if (!settings?.inbound || settings.eventTopicArn !== topic) return;
   const result = notice.safeParse(message);
   if (!result.success) return;
   const { mail, receipt } = result.data;
+  const boxes = Array.isArray(config) ? config : [config];
+  const matches = boxes.filter((m) =>
+    receipt.recipients.some((r) => r.toLowerCase() === m.sender),
+  );
+  const settings = matches[0];
+  if (
+    matches.length !== 1 ||
+    !settings?.inbound ||
+    settings.eventTopicArn !== topic
+  )
+    return;
   const { action } = receipt;
   if (
     action.topicArn !== topic ||
@@ -58,6 +70,7 @@ export async function receiveSelfHostedMail(
   const binding = await db.domain.findFirst({
     where: {
       name: settings.sender.split("@")[1],
+      ...(settings.schoolId ? { team: { name: settings.teamName } } : {}),
       status: "SUCCESS",
       externalSesIdentity: true,
     },
@@ -121,10 +134,13 @@ export async function receiveSelfHostedMail(
       SELECT "receivedAt", octet_length(mime) AS bytes FROM "InboundMail"
       WHERE "domainId" = ${binding.id} AND "sesMessageId" = ${mail.messageId}
         AND recipient = ${settings.sender}`;
-    if (stored) return {
-      ...stored,
-      key: createHash("sha256").update(JSON.stringify([binding.id, mail.messageId, settings.sender])).digest("hex"),
-    };
+    if (stored)
+      return {
+        ...stored,
+        key: createHash("sha256")
+          .update(JSON.stringify([binding.id, mail.messageId, settings.sender]))
+          .digest("hex"),
+      };
   } finally {
     s3.destroy();
   }

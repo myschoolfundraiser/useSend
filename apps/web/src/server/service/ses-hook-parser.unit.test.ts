@@ -7,6 +7,7 @@ const { mockDb, mockUpdateCampaignAnalytics, mockWebhookEmit } = vi.hoisted(
     mockDb: {
       $executeRaw: vi.fn(),
       email: {
+        updateMany: vi.fn(),
         findUnique: vi.fn(),
         update: vi.fn(),
       },
@@ -191,5 +192,19 @@ it("skips an already recorded SNS delivery before mutating counters", async () =
   mockDb.emailEvent.findUnique.mockResolvedValueOnce({ id: "receipt" });
   expect(await parseSesHook(buildEvent("Open"), "fixture")).toBe(true);
   expect(mockDb.dailyEmailUsage.upsert).not.toHaveBeenCalled();
+  expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
+});
+
+it("never replaces an existing provider binding on a conflicting header", async () => {
+  vi.clearAllMocks();
+  const event = buildEvent("Open");
+  event.mail.headers = [{ name: "X-Usesend-Email-ID", value: "email_1" }];
+  mockDb.email.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+  mockDb.email.updateMany.mockResolvedValueOnce({ count: 0 });
+  expect(await parseSesHook(event)).toBe(false);
+  expect(mockDb.email.updateMany).toHaveBeenCalledWith({
+    where: { id: "email_1", sesEmailId: null },
+    data: { sesEmailId: "ses_1" },
+  });
   expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
 });

@@ -3,13 +3,12 @@ import type { Session } from "next-auth";
 import { z } from "zod";
 import { env } from "~/env";
 import { db } from "~/server/db";
-import { readSelfHostedMailSettings } from "~/server/service/self-hosted-mail-bootstrap";
+import { readMailboxes } from "~/server/service/self-hosted-mail-bootstrap";
 
 const proof = z.strictObject({
   school: z.string().url().max(255),
   expires: z.number().int(),
 });
-const viewerEmail = "managed-dashboard@usesend.invalid";
 
 export function readDashboardAssertion(
   header: string | null,
@@ -46,21 +45,23 @@ export async function trustedDashboardSession(
   headers: Pick<Headers, "get">,
 ): Promise<Session | null> {
   if (!env.USESEND_TRUSTED_DASHBOARD || env.NEXT_PUBLIC_IS_CLOUD) return null;
-  const settings = readSelfHostedMailSettings();
+  const header = headers.get("x-usesend-dashboard-assertion");
+  const settings = readMailboxes().find((m) => {
+    const proof = readDashboardAssertion(header, m.apiKey);
+    return proof && (!m.schoolId || proof.school === m.schoolOrigin);
+  });
   if (!settings) return null;
-  const assertion = readDashboardAssertion(
-    headers.get("x-usesend-dashboard-assertion"),
-    settings.apiKey,
-  );
-  if (!assertion) return null;
-
+  const assertion = readDashboardAssertion(header, settings.apiKey)!;
+  const viewerEmail =
+    (settings.schoolId ?? "managed-dashboard") + "@usesend.invalid";
   const domain = await db.domain.findUnique({
     where: { name: settings.sender.split("@")[1], externalSesIdentity: true },
     select: { teamId: true, team: { select: { name: true } } },
   });
-  if (!domain) return null;
+  if (!domain || (settings.schoolId && domain.team.name !== settings.teamName))
+    return null;
 
-  // This installation has one reserved member for the proxy. School user
+  // Each mailbox has one reserved member for the proxy. School user
   // identities, credentials and staff membership remain in the issuing app.
   const existing = await db.user.findUnique({
     where: { email: viewerEmail },

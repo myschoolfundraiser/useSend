@@ -42,7 +42,7 @@ export async function parseSesHook(data: SesEvent, notificationId?: string) {
   const mailStatus = getEmailStatus(data);
 
   if (!mailStatus) {
-    logger.error({ data }, "Unknown email status");
+    logger.error("Unknown email status");
     return false;
   }
 
@@ -56,37 +56,40 @@ export async function parseSesHook(data: SesEvent, notificationId?: string) {
 
   logger.info({ mailStatus }, "Parsing ses hook");
 
-  let email = await db.email.findUnique({
-    where: {
-      sesEmailId,
-    },
-  });
-
-  // Handle race condition: If email not found by sesEmailId, try to find by custom header
-  if (!email) {
-    const emailIdHeader = data.mail.headers.find(
-      (h) => h.name === "X-Usesend-Email-ID" || h.name === "X-Unsend-Email-ID",
-    );
-
-    if (emailIdHeader?.value) {
-      email = await db.email.findUnique({
+  const binding = env.SELF_HOSTED_MAIL_BOOTSTRAP
+    ? (await import("./self-hosted-mail-bootstrap")).readMailboxes()
+    : [];
+  const shared = binding[0]?.schoolId;
+  const mailbox = shared
+    ? binding.find(m => m.sender === data.mail.source.toLowerCase())
+    : undefined;
+  if (shared && !mailbox) return false;
+  const domain = mailbox
+    ? await db.domain.findFirst({
         where: {
-          id: emailIdHeader.value,
+          name: mailbox.sender.split("@")[1],
+          team: { name: mailbox.teamName },
+          externalSesIdentity: true,
         },
-      });
-
-      // If found, update the sesEmailId to fix the missing reference
-      if (email) {
-        await db.email.update({
-          where: { id: email.id },
-          data: { sesEmailId },
-        });
-        logger.info(
-          { emailId: email.id, sesEmailId },
-          "Updated email with sesEmailId from webhook (race condition resolved)",
-        );
-      }
-    }
+        select: { id: true, teamId: true },
+      })
+    : undefined;
+  if (shared && !domain) return false;
+  const scope = domain ? { teamId: domain.teamId, domainId: domain.id } : {};
+  let email = await db.email.findUnique({ where: { sesEmailId, ...scope } });
+  if (!email) {
+    const ids = data.mail.headers.filter(
+      h => h.name === "X-Usesend-Email-ID" || h.name === "X-Unsend-Email-ID",
+    );
+    const id = ids.length === 1 && ids[0]?.value;
+    if (!id) return false;
+    // A callback may precede the worker's acknowledgement. Never replace
+    // a provider reference or use the header to cross a school boundary.
+    await db.email.updateMany({
+      where: { id, sesEmailId: null, ...scope },
+      data: { sesEmailId },
+    });
+    email = await db.email.findUnique({ where: { id, sesEmailId, ...scope } });
   }
 
   logger.setBindings({
@@ -96,7 +99,7 @@ export async function parseSesHook(data: SesEvent, notificationId?: string) {
   });
 
   if (!email) {
-    logger.error({ data }, "Email not found");
+    logger.error({ sesEmailId }, "Email not found");
     return false;
   }
 

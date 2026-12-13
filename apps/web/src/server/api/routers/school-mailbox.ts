@@ -41,7 +41,10 @@ const schoolMailbox = teamProcedure.use(async ({ ctx, next }) => {
   if (!ctx.session.schoolDashboardOrigin) {
     throw new TRPCError({ code: "NOT_FOUND" });
   }
-  const settings = readSelfHostedMailSettings();
+  const settings = readSelfHostedMailSettings(
+    undefined,
+    ctx.session.schoolDashboardOrigin,
+  );
   if (!settings) throw new TRPCError({ code: "NOT_FOUND" });
   const domain = await db.domain.findFirst({
     where: {
