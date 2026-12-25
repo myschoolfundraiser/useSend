@@ -1,6 +1,7 @@
 import { getApp } from "./hono";
 import getDomains from "./api/domains/get-domains";
 import sendEmail from "./api/emails/send-email";
+import getEmailReceipt from "./api/emails/get-email-receipt";
 import getEmail from "./api/emails/get-email";
 import listEmails from "./api/emails/list-emails";
 import addContact from "./api/contacts/add-contact";
@@ -46,6 +47,7 @@ deleteDomain(app);
 
 /**Email related APIs */
 getEmail(app);
+getEmailReceipt(app);
 listEmails(app);
 sendEmail(app);
 sendBatch(app);
