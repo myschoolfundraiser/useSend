@@ -12,6 +12,7 @@ const { mockDb, mockTx, mockUpdateContactSubscription } = vi.hoisted(() => {
       findFirst: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
     emailEvent: {
       create: vi.fn(),
@@ -25,7 +26,11 @@ const { mockDb, mockTx, mockUpdateContactSubscription } = vi.hoisted(() => {
       $transaction: vi.fn(async (callback: (tx: typeof mockTx) => unknown) =>
         callback(mockTx),
       ),
+      email: mockTx.email,
+      campaignEmail: { findMany: vi.fn() },
+      contactBook: { findUnique: vi.fn() },
       contact: {
+        findMany: vi.fn(),
         findUnique: vi.fn(),
       },
       campaign: {
@@ -38,10 +43,14 @@ const { mockDb, mockTx, mockUpdateContactSubscription } = vi.hoisted(() => {
   };
 });
 
-const { mockQueueAdd, mockGetJob } = vi.hoisted(() => ({
-  mockGetJob: vi.fn(),
-  mockQueueAdd: vi.fn(),
-}));
+const { mockQueueAdd, mockGetJob, batch, offerEmail, checkSuppression } =
+  vi.hoisted(() => ({
+    batch: { run: vi.fn() },
+    offerEmail: vi.fn(),
+    checkSuppression: vi.fn(),
+    mockGetJob: vi.fn(),
+    mockQueueAdd: vi.fn(),
+  }));
 
 vi.mock("~/server/db", () => ({
   db: mockDb,
@@ -66,7 +75,11 @@ vi.mock("bullmq", () => ({
     add = mockQueueAdd;
     getJob = mockGetJob;
   },
-  Worker: class {},
+  Worker: class {
+    constructor(name: string, handler: typeof batch.run) {
+      if (name === "campaign-batch") batch.run = handler;
+    }
+  },
 }));
 
 vi.mock("~/server/redis", () => ({
@@ -75,7 +88,7 @@ vi.mock("~/server/redis", () => ({
 }));
 
 vi.mock("~/server/service/email-queue-service", () => ({
-  EmailQueueService: {},
+  EmailQueueService: { queueEmail: offerEmail },
 }));
 
 vi.mock("~/server/queue/bullmq-context", () => ({
@@ -83,12 +96,12 @@ vi.mock("~/server/queue/bullmq-context", () => ({
 }));
 
 vi.mock("~/server/service/suppression-service", () => ({
-  SuppressionService: {},
+  SuppressionService: { checkMultipleEmails: checkSuppression },
 }));
 
 vi.mock("~/server/service/domain-service", () => ({
   validateApiKeyDomainAccess: vi.fn(),
-  validateDomainFromEmail: vi.fn(),
+  validateDomainFromEmail: async () => ({ id: 11, region: "us-west-2" }),
 }));
 
 vi.mock("~/server/logger/log", () => ({
@@ -262,6 +275,66 @@ it("wakes on resume, offers due batches and arms only the next deadline", async 
   expect(mockGetJob).toHaveBeenLastCalledWith("campaign-batch-campaign_1");
   expect(retry).toHaveBeenCalledWith("failed", { resetAttemptsMade: true });
   expect(mockQueueAdd).not.toHaveBeenCalled();
+});
+
+it("reuses an unclaimed recipient after a queue outage and respects a later suppression", async () => {
+  vi.clearAllMocks();
+  const job = { data: { campaignId: input.campaign.id, teamId: 7 } };
+  mockQueueAdd.mockResolvedValue({});
+  mockDb.campaign.findUnique.mockResolvedValue({
+    ...input.campaign,
+    teamId: 7,
+    domainId: 11,
+    contactBookId: "book",
+    status: "RUNNING",
+  });
+  mockDb.contact.findMany.mockResolvedValue([input.contact]);
+  mockDb.campaignEmail.findMany.mockResolvedValue([
+    { contactId: input.contact.id, emailId: "saved" },
+  ]);
+  mockDb.email.findFirst.mockResolvedValue({
+    domainId: 11,
+    from: input.campaign.from,
+    to: [input.contact.email],
+    cc: [],
+    bcc: [],
+  });
+  checkSuppression.mockResolvedValue({});
+  offerEmail.mockRejectedValueOnce(new Error("offline"));
+  await expect(batch.run(job)).rejects.toThrow("offline");
+  expect(mockDb.campaign.update).not.toHaveBeenCalled();
+
+  await batch.run(job);
+  expect(mockDb.email.findFirst).toHaveBeenCalledWith(
+    expect.objectContaining({
+      where: {
+        id: "saved",
+        teamId: 7,
+        campaignId: input.campaign.id,
+        contactId: input.contact.id,
+        latestStatus: "QUEUED",
+        submissionStartedAt: null,
+        sesEmailId: null,
+      },
+    }),
+  );
+  expect(offerEmail).toHaveBeenLastCalledWith(
+    "saved",
+    7,
+    "us-west-2",
+    false,
+    expect.any(String),
+  );
+  expect(mockDb.email.create).not.toHaveBeenCalled();
+  expect(mockDb.campaign.update).toHaveBeenCalledOnce();
+
+  checkSuppression.mockResolvedValue({ [input.contact.email]: true });
+  mockTx.email.updateMany.mockResolvedValue({ count: 1 });
+  await batch.run(job);
+  expect(offerEmail).toHaveBeenCalledTimes(2);
+  expect(mockTx.emailEvent.create).toHaveBeenCalledWith({
+    data: { emailId: "saved", teamId: 7, status: "SUPPRESSED" },
+  });
 });
 
 describe("campaign contact subscription changes", () => {
