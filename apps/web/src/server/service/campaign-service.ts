@@ -13,6 +13,7 @@ import { Queue, Worker } from "bullmq";
 import { getRedis, BULL_PREFIX } from "../redis";
 import {
   CAMPAIGN_BATCH_QUEUE,
+  CAMPAIGN_SCHEDULER_QUEUE,
   DEFAULT_QUEUE_OPTIONS,
 } from "../queue/queue-constants";
 import { logger } from "../logger/log";
@@ -378,11 +379,7 @@ export async function sendCampaign(id: string) {
     },
   });
 
-  // Kick off first batch immediately (idempotent by jobId)
-  await CampaignBatchService.queueBatch({
-    campaignId: id,
-    teamId: campaign.teamId,
-  });
+  await CampaignBatchService.wake();
 }
 
 export async function scheduleCampaign({
@@ -475,6 +472,7 @@ export async function scheduleCampaign({
     },
   });
 
+  await CampaignBatchService.wake();
   return { ok: true };
 }
 
@@ -534,6 +532,7 @@ export async function resumeCampaign({
     });
   }
 
+  await CampaignBatchService.resume(campaignId);
   return { ok: true };
 }
 
@@ -738,7 +737,6 @@ type CampaignEmailJob = {
     campaignId: string;
     previewText?: string;
     domainId: number;
-    region: string;
   };
 };
 
@@ -847,11 +845,6 @@ async function processContactEmail(jobData: CampaignEmailJob) {
   const { contact, campaign, emailConfig, allowedVariables } = jobData;
 
   const unsubscribeUrl = createUnsubUrl(contact.id, emailConfig.campaignId);
-  const oneClickUnsubUrl = createOneClickUnsubUrl(
-    contact.id,
-    emailConfig.campaignId,
-  );
-
   // Check for suppressed emails before processing
   const toEmails = [contact.email];
   const ccEmails = emailConfig.cc || [];
@@ -995,14 +988,7 @@ async function processContactEmail(jobData: CampaignEmailJob) {
     },
   });
 
-  // Queue email for sending
-  await EmailQueueService.queueEmail(
-    email.id,
-    emailConfig.teamId,
-    emailConfig.region,
-    false,
-    oneClickUnsubUrl,
-  );
+  return email.id;
 }
 
 export async function updateCampaignAnalytics(
@@ -1059,6 +1045,48 @@ export async function updateCampaignAnalytics(
 type CampaignBatchJob = TeamJob<{ campaignId: string }>;
 
 export class CampaignBatchService {
+  static readonly schedulerQueue = new Queue(CAMPAIGN_SCHEDULER_QUEUE, {
+    connection: getRedis(),
+    prefix: BULL_PREFIX,
+    skipVersionCheck: true,
+  });
+
+  static dueAt(
+    campaign: Pick<
+      Campaign,
+      "scheduledAt" | "lastSentAt" | "batchWindowMinutes"
+    >,
+  ) {
+    return Math.max(
+      campaign.scheduledAt?.getTime() ?? 0,
+      campaign.lastSentAt
+        ? campaign.lastSentAt.getTime() + campaign.batchWindowMinutes * 60_000
+        : 0,
+    );
+  }
+
+  // Wakes carry no authority. Re-read persisted status and deadlines on receipt.
+  static async wake(at?: number) {
+    await this.schedulerQueue
+      .add(
+        "wake",
+        {},
+        {
+          ...DEFAULT_QUEUE_OPTIONS,
+          attempts: 3,
+          backoff: { type: "exponential", delay: 1000 },
+          ...(at !== undefined && {
+            delay: Math.max(0, at - Date.now()),
+            jobId: `wake-${at}`,
+          }),
+        },
+      )
+      .catch(() => {
+        // The database change already committed. Keep the batch ID reusable.
+        logger.warn("Campaign wake unavailable, awaiting recovery");
+      });
+  }
+
   private static batchQueue = new Queue<CampaignBatchJob>(
     CAMPAIGN_BATCH_QUEUE,
     {
@@ -1079,12 +1107,11 @@ export class CampaignBatchService {
       if (!campaign) return;
       if (!campaign.contactBookId) return;
 
-      // Skip paused campaigns
-      if (campaign.status === "PAUSED") return;
-
-      // Respect scheduledAt if set
-      if (campaign.scheduledAt && campaign.scheduledAt.getTime() > Date.now())
+      // A wake may outlive a pause, a reschedule or the final batch.
+      if (campaign.status !== "SCHEDULED" && campaign.status !== "RUNNING")
         return;
+      const due = CampaignBatchService.dueAt(campaign);
+      if (due > Date.now()) return CampaignBatchService.wake(due);
 
       // First touch moves SCHEDULED -> RUNNING
       if (campaign.status === "SCHEDULED") {
@@ -1130,79 +1157,132 @@ export class CampaignBatchService {
         return;
       }
 
-      // Fetch domain for region and id
-      const domain = await db.domain.findUnique({
-        where: { id: campaign.domainId },
-      });
-      if (!domain) return;
+      const domain = await validateDomainFromEmail(
+        campaign.from,
+        campaign.teamId,
+      );
+      if (domain.id !== campaign.domainId)
+        throw new Error("Campaign sender changed");
 
-      // Bulk existence check to avoid duplicates while unique is not enforced
       const existing = await db.campaignEmail.findMany({
         where: {
           campaignId: campaign.id,
           contactId: { in: contacts.map((c) => c.id) },
         },
-        select: { contactId: true },
+        select: { contactId: true, emailId: true },
       });
-      const existingSet = new Set(existing.map((e) => e.contactId));
+      const mapped = new Map(existing.map((e) => [e.contactId, e.emailId]));
+      const emailConfig = {
+        from: campaign.from,
+        subject: campaign.subject,
+        replyTo: Array.isArray(campaign.replyTo) ? campaign.replyTo : [],
+        cc: Array.isArray(campaign.cc) ? campaign.cc : [],
+        bcc: Array.isArray(campaign.bcc) ? campaign.bcc : [],
+        teamId: campaign.teamId,
+        campaignId: campaign.id,
+        previewText: campaign.previewText ?? undefined,
+        domainId: domain.id,
+      };
 
-      // Process each contact in this batch
       for (const contact of contacts) {
-        if (existingSet.has(contact.id)) continue;
-
-        try {
-          await processContactEmail({
-            contact,
-            campaign,
-            allowedVariables,
-            emailConfig: {
-              from: campaign.from,
-              subject: campaign.subject,
-              replyTo: Array.isArray(campaign.replyTo) ? campaign.replyTo : [],
-              cc: Array.isArray(campaign.cc) ? campaign.cc : [],
-              bcc: Array.isArray(campaign.bcc) ? campaign.bcc : [],
-              teamId: campaign.teamId,
-              campaignId: campaign.id,
-              previewText: campaign.previewText ?? undefined,
-              domainId: domain.id,
-              region: domain.region,
+        let emailId = mapped.get(contact.id);
+        if (emailId) {
+          // A crash between the mapping and Redis leaves an unclaimed email.
+          // Never replay a provider attempt, including an ambiguous one.
+          const unclaimed = {
+            id: emailId,
+            teamId: campaign.teamId,
+            campaignId,
+            contactId: contact.id,
+            latestStatus: "QUEUED",
+            submissionStartedAt: null,
+            sesEmailId: null,
+          } as const;
+          const pending = await db.email.findFirst({
+            where: unclaimed,
+            select: {
+              domainId: true,
+              from: true,
+              to: true,
+              cc: true,
+              bcc: true,
             },
           });
-        } catch (err) {
-          logger.error(
-            { err, contactId: contact.id, campaignId },
-            "Failed to process contact; skipping to next",
+          if (!pending) continue;
+          if (
+            pending.domainId !== domain.id ||
+            pending.from !== campaign.from ||
+            pending.to.length !== 1 ||
+            pending.to[0] !== contact.email ||
+            pending.cc.some((v) => !emailConfig.cc.includes(v)) ||
+            pending.bcc.some((v) => !emailConfig.bcc.includes(v))
+          )
+            throw new Error("Campaign recipient changed");
+          const addresses = [...pending.to, ...pending.cc, ...pending.bcc];
+          const suppression = await SuppressionService.checkMultipleEmails(
+            addresses,
+            campaign.teamId,
           );
+          if (addresses.some((v) => suppression[v])) {
+            await db.$transaction(async (tx) => {
+              const { count } = await tx.email.updateMany({
+                where: unclaimed,
+                data: { latestStatus: "SUPPRESSED" },
+              });
+              if (count)
+                await tx.emailEvent.create({
+                  data: {
+                    emailId: unclaimed.id,
+                    teamId: campaign.teamId,
+                    status: "SUPPRESSED",
+                  },
+                });
+            });
+            continue;
+          }
+        } else {
           try {
+            emailId = await processContactEmail({
+              contact,
+              campaign,
+              allowedVariables,
+              emailConfig,
+            });
+          } catch (error) {
             await recordCampaignContactFailure({
               contact,
               campaign,
-              emailConfig: {
-                replyTo: Array.isArray(campaign.replyTo)
-                  ? campaign.replyTo
-                  : [],
-                cc: Array.isArray(campaign.cc) ? campaign.cc : [],
-                bcc: Array.isArray(campaign.bcc) ? campaign.bcc : [],
-                teamId: campaign.teamId,
-                domainId: domain.id,
-              },
-              error: err,
+              emailConfig,
+              error,
             });
-          } catch (recordErr) {
-            logger.error(
-              { err: recordErr, contactId: contact.id, campaignId },
-              "Failed to record campaign contact failure; skipping to next",
-            );
+            continue;
           }
         }
+
+        // A broker outage must retry the batch without advancing the cursor
+        // or turning an unacknowledged enqueue into a terminal recipient error.
+        if (emailId)
+          await EmailQueueService.queueEmail(
+            emailId,
+            campaign.teamId,
+            domain.region,
+            false,
+            createOneClickUnsubUrl(contact.id, campaign.id),
+          );
       }
 
       // Advance cursor and timestamp
       const newCursor = contacts[contacts.length - 1]?.id;
+      const lastSentAt = new Date();
       await db.campaign.update({
         where: { id: campaignId },
-        data: { lastCursor: newCursor, lastSentAt: new Date() },
+        data: { lastCursor: newCursor, lastSentAt },
       });
+      // Let BullMQ retire the current batch ID before offering the next page.
+      await CampaignBatchService.wake(
+        lastSentAt.getTime() +
+          Math.max(1500, campaign.batchWindowMinutes * 60_000),
+      );
     }),
     {
       connection: getRedis(),
@@ -1212,6 +1292,16 @@ export class CampaignBatchService {
     },
   );
 
+  // Retain exhausted jobs for inspection. Only an explicit resume may retry one.
+  static async resume(campaignId: string) {
+    const job = await this.batchQueue.getJob(`campaign-batch-${campaignId}`);
+    if (job && (await job.isFailed())) {
+      await job.retry("failed", { resetAttemptsMade: true });
+      return;
+    }
+    await this.wake();
+  }
+
   static async queueBatch({
     campaignId,
     teamId,
@@ -1219,37 +1309,15 @@ export class CampaignBatchService {
     campaignId: string;
     teamId?: number;
   }) {
-    // Defensive check: avoid enqueue if window not elapsed (scheduler already enforces)
-    try {
-      const campaign = await db.campaign.findUnique({
-        where: { id: campaignId },
-        select: { lastSentAt: true, batchWindowMinutes: true, status: true },
-      });
-      if (!campaign) return;
-      if (campaign.status === "PAUSED" || campaign.status === "SENT") return;
-      const windowMin = campaign.batchWindowMinutes ?? 0;
-      if (windowMin > 0 && campaign.lastSentAt) {
-        const elapsedMs = Date.now() - new Date(campaign.lastSentAt).getTime();
-        const windowMs = windowMin * 60 * 1000;
-        if (elapsedMs < windowMs) {
-          logger.debug(
-            { campaignId, remainingMs: windowMs - elapsedMs },
-            "Defensive skip enqueue; window not elapsed",
-          );
-          return;
-        }
-      }
-    } catch (err) {
-      logger.warn(
-        { err, campaignId },
-        "Failed defensive window check; proceeding to enqueue",
-      );
-    }
-
     await this.batchQueue.add(
       `campaign-${campaignId}`,
       { campaignId, teamId },
-      { jobId: `campaign-batch-${campaignId}`, ...DEFAULT_QUEUE_OPTIONS },
+      {
+        ...DEFAULT_QUEUE_OPTIONS,
+        jobId: `campaign-batch-${campaignId}`,
+        attempts: 3,
+        backoff: { type: "exponential", delay: 1000 },
+      },
     );
   }
 }
