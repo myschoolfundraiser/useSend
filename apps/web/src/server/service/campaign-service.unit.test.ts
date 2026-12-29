@@ -21,6 +21,7 @@ const { mockDb, mockTx, mockUpdateContactSubscription } = vi.hoisted(() => {
   return {
     mockTx,
     mockDb: {
+      // eslint-disable-next-line no-unused-vars -- tx names a TypeScript parameter in the callback type.
       $transaction: vi.fn(async (callback: (tx: typeof mockTx) => unknown) =>
         callback(mockTx),
       ),
@@ -28,6 +29,7 @@ const { mockDb, mockTx, mockUpdateContactSubscription } = vi.hoisted(() => {
         findUnique: vi.fn(),
       },
       campaign: {
+        findMany: vi.fn(),
         findUnique: vi.fn(),
         update: vi.fn(),
       },
@@ -36,7 +38,8 @@ const { mockDb, mockTx, mockUpdateContactSubscription } = vi.hoisted(() => {
   };
 });
 
-const { mockQueueAdd } = vi.hoisted(() => ({
+const { mockQueueAdd, mockGetJob } = vi.hoisted(() => ({
+  mockGetJob: vi.fn(),
   mockQueueAdd: vi.fn(),
 }));
 
@@ -61,6 +64,7 @@ vi.mock("~/server/service/contact-service", () => ({
 vi.mock("bullmq", () => ({
   Queue: class {
     add = mockQueueAdd;
+    getJob = mockGetJob;
   },
   Worker: class {},
 }));
@@ -96,8 +100,9 @@ vi.mock("~/server/logger/log", () => ({
   },
 }));
 
+import { CampaignSchedulerService } from "../jobs/campaign-scheduler-job";
 import {
-  CampaignBatchService,
+  resumeCampaign,
   recordCampaignContactFailure,
   subscribeContact,
   unsubscribeContact,
@@ -202,29 +207,61 @@ describe("recordCampaignContactFailure", () => {
   });
 });
 
-describe("CampaignBatchService", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+it("wakes on resume, offers due batches and arms only the next deadline", async () => {
+  mockQueueAdd.mockResolvedValue({});
+  mockDb.campaign.findUnique.mockResolvedValue({ scheduledAt: null });
+  await resumeCampaign({ campaignId: "campaign_1", teamId: 7 });
+  expect(mockQueueAdd).toHaveBeenCalledWith(
+    "wake",
+    {},
+    expect.not.objectContaining({ delay: expect.anything() }),
+  );
 
-  it("queues batches with a BullMQ-safe custom job ID", async () => {
-    mockDb.campaign.findUnique.mockResolvedValue({
-      lastSentAt: null,
-      batchWindowMinutes: 0,
-      status: "SCHEDULED",
-    });
+  mockQueueAdd.mockClear();
+  const now = Date.now();
+  const ready = {
+    id: "campaign_1",
+    teamId: 7,
+    scheduledAt: null,
+    lastSentAt: null,
+    batchWindowMinutes: 0,
+  };
+  mockDb.campaign.findMany.mockResolvedValue([
+    ready,
+    { ...ready, id: "later", scheduledAt: new Date(now + 120_000) },
+    { ...ready, id: "paced", lastSentAt: new Date(now), batchWindowMinutes: 1 },
+  ]);
+  await CampaignSchedulerService.reconcile();
+  expect(mockQueueAdd).toHaveBeenCalledTimes(2);
+  expect(mockQueueAdd).toHaveBeenCalledWith(
+    "campaign-campaign_1",
+    { campaignId: "campaign_1", teamId: 7 },
+    expect.objectContaining({
+      jobId: "campaign-batch-campaign_1",
+      attempts: 3,
+      backoff: { type: "exponential", delay: 1000 },
+    }),
+  );
+  expect(mockQueueAdd).toHaveBeenCalledWith(
+    "wake",
+    {},
+    expect.objectContaining({
+      jobId: `wake-${now + 60_000}`,
+      delay: expect.any(Number),
+    }),
+  );
 
-    await CampaignBatchService.queueBatch({
-      campaignId: "campaign_1",
-      teamId: 7,
-    });
+  mockQueueAdd.mockClear();
+  mockDb.campaign.findMany.mockResolvedValue([]);
+  await CampaignSchedulerService.reconcile();
+  expect(mockQueueAdd).not.toHaveBeenCalled();
 
-    expect(mockQueueAdd).toHaveBeenCalledWith(
-      "campaign-campaign_1",
-      { campaignId: "campaign_1", teamId: 7 },
-      expect.objectContaining({ jobId: "campaign-batch-campaign_1" }),
-    );
-  });
+  const retry = vi.fn();
+  mockGetJob.mockResolvedValueOnce({ isFailed: async () => true, retry });
+  await resumeCampaign({ campaignId: "campaign_1", teamId: 7 });
+  expect(mockGetJob).toHaveBeenLastCalledWith("campaign-batch-campaign_1");
+  expect(retry).toHaveBeenCalledWith("failed", { resetAttemptsMade: true });
+  expect(mockQueueAdd).not.toHaveBeenCalled();
 });
 
 describe("campaign contact subscription changes", () => {

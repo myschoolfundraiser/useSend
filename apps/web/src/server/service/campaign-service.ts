@@ -13,6 +13,7 @@ import { Queue, Worker } from "bullmq";
 import { getRedis, BULL_PREFIX } from "../redis";
 import {
   CAMPAIGN_BATCH_QUEUE,
+  CAMPAIGN_SCHEDULER_QUEUE,
   DEFAULT_QUEUE_OPTIONS,
 } from "../queue/queue-constants";
 import { logger } from "../logger/log";
@@ -378,11 +379,7 @@ export async function sendCampaign(id: string) {
     },
   });
 
-  // Kick off first batch immediately (idempotent by jobId)
-  await CampaignBatchService.queueBatch({
-    campaignId: id,
-    teamId: campaign.teamId,
-  });
+  await CampaignBatchService.wake();
 }
 
 export async function scheduleCampaign({
@@ -475,6 +472,7 @@ export async function scheduleCampaign({
     },
   });
 
+  await CampaignBatchService.wake();
   return { ok: true };
 }
 
@@ -534,6 +532,7 @@ export async function resumeCampaign({
     });
   }
 
+  await CampaignBatchService.resume(campaignId);
   return { ok: true };
 }
 
@@ -1059,6 +1058,48 @@ export async function updateCampaignAnalytics(
 type CampaignBatchJob = TeamJob<{ campaignId: string }>;
 
 export class CampaignBatchService {
+  static readonly schedulerQueue = new Queue(CAMPAIGN_SCHEDULER_QUEUE, {
+    connection: getRedis(),
+    prefix: BULL_PREFIX,
+    skipVersionCheck: true,
+  });
+
+  static dueAt(
+    campaign: Pick<
+      Campaign,
+      "scheduledAt" | "lastSentAt" | "batchWindowMinutes"
+    >,
+  ) {
+    return Math.max(
+      campaign.scheduledAt?.getTime() ?? 0,
+      campaign.lastSentAt
+        ? campaign.lastSentAt.getTime() + campaign.batchWindowMinutes * 60_000
+        : 0,
+    );
+  }
+
+  // Wakes carry no authority. Re-read persisted status and deadlines on receipt.
+  static async wake(at?: number) {
+    await this.schedulerQueue
+      .add(
+        "wake",
+        {},
+        {
+          ...DEFAULT_QUEUE_OPTIONS,
+          attempts: 3,
+          backoff: { type: "exponential", delay: 1000 },
+          ...(at !== undefined && {
+            delay: Math.max(0, at - Date.now()),
+            jobId: `wake-${at}`,
+          }),
+        },
+      )
+      .catch(() => {
+        // The database change already committed. Keep the batch ID reusable.
+        logger.warn("Campaign wake unavailable, awaiting recovery");
+      });
+  }
+
   private static batchQueue = new Queue<CampaignBatchJob>(
     CAMPAIGN_BATCH_QUEUE,
     {
@@ -1079,12 +1120,11 @@ export class CampaignBatchService {
       if (!campaign) return;
       if (!campaign.contactBookId) return;
 
-      // Skip paused campaigns
-      if (campaign.status === "PAUSED") return;
-
-      // Respect scheduledAt if set
-      if (campaign.scheduledAt && campaign.scheduledAt.getTime() > Date.now())
+      // A wake may outlive a pause, a reschedule or the final batch.
+      if (campaign.status !== "SCHEDULED" && campaign.status !== "RUNNING")
         return;
+      const due = CampaignBatchService.dueAt(campaign);
+      if (due > Date.now()) return CampaignBatchService.wake(due);
 
       // First touch moves SCHEDULED -> RUNNING
       if (campaign.status === "SCHEDULED") {
@@ -1199,10 +1239,16 @@ export class CampaignBatchService {
 
       // Advance cursor and timestamp
       const newCursor = contacts[contacts.length - 1]?.id;
+      const lastSentAt = new Date();
       await db.campaign.update({
         where: { id: campaignId },
-        data: { lastCursor: newCursor, lastSentAt: new Date() },
+        data: { lastCursor: newCursor, lastSentAt },
       });
+      // Let BullMQ retire the current batch ID before offering the next page.
+      await CampaignBatchService.wake(
+        lastSentAt.getTime() +
+          Math.max(1500, campaign.batchWindowMinutes * 60_000),
+      );
     }),
     {
       connection: getRedis(),
@@ -1212,6 +1258,16 @@ export class CampaignBatchService {
     },
   );
 
+  // Retain exhausted jobs for inspection. Only an explicit resume may retry one.
+  static async resume(campaignId: string) {
+    const job = await this.batchQueue.getJob(`campaign-batch-${campaignId}`);
+    if (job && (await job.isFailed())) {
+      await job.retry("failed", { resetAttemptsMade: true });
+      return;
+    }
+    await this.wake();
+  }
+
   static async queueBatch({
     campaignId,
     teamId,
@@ -1219,37 +1275,15 @@ export class CampaignBatchService {
     campaignId: string;
     teamId?: number;
   }) {
-    // Defensive check: avoid enqueue if window not elapsed (scheduler already enforces)
-    try {
-      const campaign = await db.campaign.findUnique({
-        where: { id: campaignId },
-        select: { lastSentAt: true, batchWindowMinutes: true, status: true },
-      });
-      if (!campaign) return;
-      if (campaign.status === "PAUSED" || campaign.status === "SENT") return;
-      const windowMin = campaign.batchWindowMinutes ?? 0;
-      if (windowMin > 0 && campaign.lastSentAt) {
-        const elapsedMs = Date.now() - new Date(campaign.lastSentAt).getTime();
-        const windowMs = windowMin * 60 * 1000;
-        if (elapsedMs < windowMs) {
-          logger.debug(
-            { campaignId, remainingMs: windowMs - elapsedMs },
-            "Defensive skip enqueue; window not elapsed",
-          );
-          return;
-        }
-      }
-    } catch (err) {
-      logger.warn(
-        { err, campaignId },
-        "Failed defensive window check; proceeding to enqueue",
-      );
-    }
-
     await this.batchQueue.add(
       `campaign-${campaignId}`,
       { campaignId, teamId },
-      { jobId: `campaign-batch-${campaignId}`, ...DEFAULT_QUEUE_OPTIONS },
+      {
+        ...DEFAULT_QUEUE_OPTIONS,
+        jobId: `campaign-batch-${campaignId}`,
+        attempts: 3,
+        backoff: { type: "exponential", delay: 1000 },
+      },
     );
   }
 }
